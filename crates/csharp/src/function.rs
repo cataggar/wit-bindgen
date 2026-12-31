@@ -1,3 +1,4 @@
+use crate::CSharpRuntime;
 use crate::csharp_ident::ToCSharpIdent;
 use crate::interface::{
     InterfaceGenerator, ParameterType, resource_func_name, resource_handle_property_name,
@@ -6,7 +7,6 @@ use crate::interface::{
 };
 use crate::world_generator::CSharp;
 use heck::ToUpperCamelCase;
-use regex::Regex;
 use std::fmt::Write;
 use std::mem;
 use std::ops::Deref;
@@ -38,10 +38,12 @@ pub(crate) struct FunctionBindgen<'a, 'b> {
     is_block: bool,
     fixed_statments: Vec<Fixed>,
     parameter_type: ParameterType,
-    pub(crate) result_type: Option<Type>,
-    pub(crate) resource_type_name: Option<String>,
+    /// The name of the function in the canonical ABI, such as `[static]response.new`.
+    core_name: String,
     /// The function's futures and streams in signature order; see `future_or_stream_index`.
-    pub(crate) futures_and_streams: Vec<TypeId>,
+    futures_and_streams: Vec<TypeId>,
+    /// Whether lowered values are freed with the cleanups. If not, somebody else owns them.
+    pub(crate) free_lowered: bool,
 }
 
 impl<'a, 'b> FunctionBindgen<'a, 'b> {
@@ -52,7 +54,6 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
         params: Box<[String]>,
         results: Vec<TypeId>,
         parameter_type: ParameterType,
-        result_type: Option<Type>,
     ) -> FunctionBindgen<'a, 'b> {
         let mut locals = Ns::default();
         // Ensure temporary variable names don't clash with parameter names:
@@ -79,13 +80,31 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             is_block: false,
             fixed_statments: Vec::new(),
             parameter_type: parameter_type,
-            result_type: result_type,
-            resource_type_name: None,
+            core_name: String::new(),
             futures_and_streams: Vec::new(),
+            free_lowered: false,
         }
     }
 
-    fn cleanups_var(&mut self) -> String {
+    /// Sets the function whose futures and streams are lifted and lowered.
+    pub(crate) fn set_func(&mut self, func: &wit_parser::Function) {
+        self.core_name = func.name.clone();
+        self.futures_and_streams = func.find_futures_and_streams(self.interface_gen.resolve);
+    }
+
+    /// Frees native memory with the cleanups, if this function still owns it.
+    pub(crate) fn free_with_cleanups(&mut self, address: &str, free: &str) {
+        if self.free_lowered {
+            self.needs_cleanup = true;
+            let cleanups = self.cleanups_var();
+            uwriteln!(
+                self.src,
+                "{cleanups}.Add(() => global::System.Runtime.InteropServices.NativeMemory.{free}({address}));"
+            );
+        }
+    }
+
+    pub(crate) fn cleanups_var(&mut self) -> String {
         if let Some(cleanups) = &self.cleanups {
             cleanups.clone()
         } else {
@@ -384,7 +403,7 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
                 "\
                 case {index}:
                 {{
-                    ret = {head}{ty}.Err(({err_ty}) e.Value){tail};
+                    {ret} = {head}{ty}.Err(({err_ty}) e.Value){tail};
                     break;
                 }}
                 "
@@ -895,7 +914,24 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         let ptr: String = self.locals.tmp("listPtr");
                         let handle: String = self.locals.tmp("gcHandle");
 
-                        if !self.is_block && self.parameter_type == ParameterType::Span {
+                        if self.free_lowered && self.parameter_type != ParameterType::ABI {
+                            // A `fixed` statement ends before the callee reads the list.
+                            self.needs_cleanup = true;
+                            let cleanups = self.cleanups_var();
+                            let list = if self.parameter_type == ParameterType::Memory {
+                                format!("{list}.Span")
+                            } else {
+                                list.clone()
+                            };
+                            uwrite!(
+                                self.src,
+                                "
+                                var {handle} = global::System.Runtime.InteropServices.GCHandle.Alloc({list}.ToArray(), global::System.Runtime.InteropServices.GCHandleType.Pinned);
+                                var {ptr} = {handle}.AddrOfPinnedObject();
+                                {cleanups}.Add(()=> {handle}.Free());
+                                "
+                            );
+                        } else if !self.is_block && self.parameter_type == ParameterType::Span {
                             self.fixed_statments.push(Fixed {
                                 item_to_pin: list.clone(),
                                 ptr_name: ptr.clone(),
@@ -943,6 +979,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                             global::System.MemoryExtensions.AsSpan({list}).CopyTo(new global::System.Span<{ty}>({address},{byte_length}));
                             "
                         );
+                        self.free_with_cleanups(&address, "Free");
 
                         results.push(format!("(int)({address})"));
                         results.push(format!("{list}.Length"));
@@ -1009,6 +1046,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         global::System.Text.Encoding.UTF8.GetBytes({string_span}, new global::System.Span<byte>({str_ptr}, {length}));
                         "
                     );
+                    self.free_with_cleanups(&str_ptr, "Free");
                     results.push(format!("(int){str_ptr}"));
                 }
 
@@ -1106,6 +1144,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                             void* {address} = global::System.Runtime.InteropServices.NativeMemory.AlignedAlloc({buffer_size}, {align});
                             "
                         );
+                        self.free_with_cleanups(&address, "AlignedFree");
                     }
                 }
 
@@ -1239,30 +1278,38 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     .unwrap()
                     .to_upper_camel_case();
 
-                let mut oper = String::new();
-
-                for (i, param) in operands.iter().enumerate() {
-                    if i == 0 && matches!(self.kind, FunctionKind::Method(_)) {
-                        continue;
-                    }
-
-                    oper.push_str(&format!("({param})"));
-
-                    if i < operands.len() && operands.len() != i + 1 {
-                        oper.push_str(", ");
-                    }
-                }
-
                 let is_async = InterfaceGenerator::is_async(self.kind);
+                let is_method = matches!(
+                    self.kind,
+                    FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)
+                );
+                let lifted = operands.join(", ");
+                let mut oper = operands
+                    .iter()
+                    .skip(is_method as usize)
+                    .map(|param| format!("({param})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
                 if is_async && self.interface_gen.direction == Direction::Export {
                     // The UCO method cannot be async so we create and call another async method.
                     // This allows us to follow the same codegen pattern as other languages.
                     self.interface_gen.csharp_gen.needs_async_support = true;
                     let async_func_name = format!("{}Async", self.func_name.to_upper_camel_case());
 
-                    uwriteln!(
-                        self.src,
-                        r#"var task = {async_func_name}({oper});
+                    let is_core_clr =
+                        self.interface_gen.csharp_gen.opts.runtime == CSharpRuntime::CoreCLR;
+                    if is_core_clr {
+                        uwriteln!(
+                            self.src,
+                            "return AsyncSupport.StartExport(() => {async_func_name}({lifted}));
+                            }}
+                            "
+                        );
+                    } else {
+                        uwriteln!(
+                            self.src,
+                            r#"var task = {async_func_name}({lifted});
                         if (task.IsCompletedSuccessfully)
                         {{
                             return (int)CallbackCode.Exit;
@@ -1288,44 +1335,50 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         return (int)CallbackCode.Wait | (int)(contextTaskPtr->WaitableSetHandle << 4);
                 }}
                     "#
-                    );
+                        );
+                    }
 
                     // Start the Async function
                     let cleanups = self.cleanups_var();
-                    let params_str = func
-                        .params
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| {
-                            let mut param_type =
-                                self.interface_gen.type_name_with_qualifier(&p.ty, false);
+                    let mut params_str = Vec::with_capacity(func.params.len());
+                    for param in func.params.iter() {
+                        let mut param_type =
+                            self.interface_gen.type_name_with_qualifier(&param.ty, true);
 
-                            // Resource types need the Impl class to be distinguised.
-                            match p.ty {
-                                Type::Id(type_id) => {
-                                    let id = dealias(self.interface_gen.resolve, type_id);
-
-                                    let kind = &self.interface_gen.resolve.types[id].kind;
-                                    match kind {
-                                        TypeDefKind::Handle(handle) => {
-                                            let (Handle::Own(ty) | Handle::Borrow(ty)) = handle;
-                                            param_type =
-                                                self.interface_gen.csharp_gen.all_resources[&ty]
-                                                    .export_impl_name();
-                                        }
-                                        _ => {}
-                                    }
+                        // Exported resource types need the Impl class to be distinguished.
+                        if let Type::Id(type_id) = param.ty {
+                            let id = dealias(self.interface_gen.resolve, type_id);
+                            if let TypeDefKind::Handle(Handle::Own(ty) | Handle::Borrow(ty)) =
+                                &self.interface_gen.resolve.types[id].kind
+                            {
+                                let resource = &self.interface_gen.csharp_gen.all_resources
+                                    [&dealias(self.interface_gen.resolve, *ty)];
+                                if resource.direction == Direction::Export {
+                                    param_type = resource.export_impl_name();
                                 }
-                                _ => {}
                             }
+                        }
 
-                            format!("{} {}", param_type, strip_lift(&operands[i]))
-                        })
+                        params_str.push((param_type, self.locals.tmp("arg")));
+                    }
+
+                    // The operands belong to the method that starts this one.
+                    operands.clear();
+                    operands.extend(params_str.iter().map(|(_, name)| name.clone()));
+                    oper = operands[is_method as usize..].join(", ");
+                    let params_str = params_str
+                        .iter()
+                        .map(|(ty, name)| format!("{ty} {name}"))
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let task_type = if is_core_clr {
+                        "global::System.Threading.Tasks.Task<global::System.Action>"
+                    } else {
+                        "global::System.Threading.Tasks.Task"
+                    };
                     uwriteln!(
                         self.src,
-                        r#"public static async global::System.Threading.Tasks.Task {async_func_name}({params_str})
+                        r#"public static async {task_type} {async_func_name}({params_str})
                     {{
                         var {cleanups} = new global::System.Collections.Generic.List<global::System.Action>();
 
@@ -1416,6 +1469,24 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         "((global::System.IDisposable?){drop})?.Dispose();"
                     );
                 }
+
+                if is_async && self.interface_gen.direction == Direction::Export {
+                    // `await` isn't possible in an unsafe context, but lowering the result needs one. With the event
+                    // loop of .NET, other exports can run this method, but only this one can return its result.
+                    self.src.push_str(
+                        if self.interface_gen.csharp_gen.opts.runtime == CSharpRuntime::CoreCLR {
+                            "unsafe
+                            {
+                            return () =>
+                            {
+                            "
+                        } else {
+                            "unsafe
+                            {
+                            "
+                        },
+                    );
+                }
             }
 
             Instruction::Return { amt, .. } => {
@@ -1436,7 +1507,16 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     );
                 }
 
-                if self.needs_cleanup {
+                if self.needs_cleanup
+                    && self.free_lowered
+                    && self.interface_gen.direction == Direction::Export
+                {
+                    // The caller reads the result after this method has returned.
+                    self.interface_gen.csharp_gen.needs_post_return = true;
+                    let cleanups = self.cleanups_var();
+                    self.src
+                        .insert_str(0, &format!("var {cleanups} = PostReturn.Start();\n"));
+                } else if self.needs_cleanup {
                     let cleanups = self.cleanups_var();
                     let cleanup = self.locals.tmp("cleanup");
                     if !(InterfaceGenerator::is_async(self.kind)
@@ -1679,7 +1759,6 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                                 "var {resource} = ({export_name}) {export_name}.repTable.Get({op});"
                             );
                         }
-                        self.resource_type_name = Some(export_name);
                     }
                 }
                 results.push(resource);
@@ -1708,7 +1787,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 match inst {
                     Instruction::FutureLower { .. } => {
                         self.interface_gen.add_future(
-                            self.func_name,
+                            &self.core_name,
                             index,
                             &generic_type_name,
                             &generic_type_name_with_qualifier,
@@ -1717,7 +1796,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     }
                     _ => {
                         self.interface_gen.add_stream(
-                            self.func_name,
+                            &self.core_name,
                             index,
                             &generic_type_name,
                             &generic_type_name_with_qualifier,
@@ -1750,6 +1829,19 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         }}"
                         );
                     }
+
+                    self.src.push_str(
+                        if self.interface_gen.csharp_gen.opts.runtime == CSharpRuntime::CoreCLR {
+                            "
+                            };
+                            }
+                            "
+                        } else {
+                            "
+                            }
+                            "
+                        },
+                    );
                 }
             }
 
@@ -1799,7 +1891,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 match inst {
                     Instruction::FutureLift { .. } => {
                         self.interface_gen.add_future(
-                            self.func_name,
+                            &self.core_name,
                             index,
                             &generic_type_name,
                             &generic_type_name_with_qualifier,
@@ -1808,7 +1900,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     }
                     _ => {
                         self.interface_gen.add_stream(
-                            self.func_name,
+                            &self.core_name,
                             index,
                             &generic_type_name,
                             &generic_type_name_with_qualifier,
@@ -1891,6 +1983,7 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                             void* {address} = global::System.Runtime.InteropServices.NativeMemory.AlignedAlloc({buffer_size}, {align});
                             "
                         );
+                        self.free_with_cleanups(&address, "AlignedFree");
                     }
                 }
 
@@ -2117,14 +2210,6 @@ impl Bindgen for FunctionBindgen<'_, '_> {
     fn is_list_canonical(&self, _resolve: &Resolve, element: &Type) -> bool {
         crate::world_generator::is_primitive(element)
     }
-}
-
-// TODO: this is not great, we want the underlying parameter, but it is passed in operands already lifted.
-// This regex will transform unchecked((uint)(p0)) -> p0
-pub fn strip_lift(lifted_param: &String) -> String {
-    let re = Regex::new(r"(?x)unchecked\(\s*\(\s*\w+\s*\)\s*\(\s*(\w+)\s*\)\s*\)").unwrap();
-    let out = re.replace_all(lifted_param, "$1");
-    out.into_owned()
 }
 
 /// Dereference any number `TypeDefKind::Type` aliases to retrieve the target type.

@@ -28,272 +28,58 @@ public enum CancelCode : uint
     Cancelled = 2,
 }
 
-// The context that we will create in unmanaged memory and pass to context_set.
-// TODO: C has world specific types for these pointers, perhaps C# would benefit from those also.
-[StructLayout(LayoutKind.Sequential)]
-public struct ContextTask
+public static partial class AsyncSupport
 {
-    public int WaitableSetHandle;
-    public int FutureHandle;
-}
-
-public static class AsyncSupport
-{
-    private static ConcurrentDictionary<int, ConcurrentDictionary<int, WaitableInfoState>> pendingTasks = new ();
-    internal static class PollWasmInterop
+    /// <summary>
+    /// Completes the task of an async import when its subtask returns.
+    /// </summary>
+    /// <param name="onCompleted">
+    /// Frees the memory of the parameters and the result. The callee can use both until it returns.
+    /// </param>
+    internal static Task TaskFromStatus(uint status, Action? onCompleted = null)
     {
-        [DllImport("wasi:io/poll@0.2.0", EntryPoint = "poll"), WasmImportLinkage]
-        internal static extern void wasmImportPoll(nint p0, int p1, nint p2);
+        return TaskFromStatus<int>(status, static () => 0, onCompleted);
     }
 
-    private static class Interop
-    {
-        [global::System.Runtime.InteropServices.DllImport("$root", EntryPoint = "[waitable-set-new]"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-        internal static extern int WaitableSetNew();
-
-        [global::System.Runtime.InteropServices.DllImport("$root", EntryPoint = "[waitable-join]"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-        internal static extern void WaitableJoin(int waitable, int set);
-
-        [global::System.Runtime.InteropServices.DllImport("$root", EntryPoint = "[waitable-set-wait]"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-        internal static unsafe extern int WaitableSetWait(int waitable, uint* waitableHandlePtr);
-
-        [global::System.Runtime.InteropServices.DllImport("$root", EntryPoint = "[waitable-set-poll]"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-        internal static unsafe extern uint WaitableSetPoll(int waitable, uint* waitableHandlePtr);
-
-        [global::System.Runtime.InteropServices.DllImport("$root", EntryPoint = "[waitable-set-drop]"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-        internal static extern void WaitableSetDrop(int waitable);
-
-        [global::System.Runtime.InteropServices.DllImport("$root", EntryPoint = "[context-set-0]"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-        internal static unsafe extern void ContextSet(ContextTask* waitable);
-
-        [global::System.Runtime.InteropServices.DllImport("$root", EntryPoint = "[context-get-0]"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-        internal static unsafe extern ContextTask* ContextGet();
-
-        [global::System.Runtime.InteropServices.DllImport("$root", EntryPoint = "[subtask-drop]"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-        internal static unsafe extern void SubtaskDrop(int handle);
-    }
-
-    public static int WaitableSetNew() 
-    {
-        return Interop.WaitableSetNew();
-    }
-
-    // unsafe because we are using pointers.
-    public static unsafe void WaitableSetPoll(int waitableHandle) 
-    {
-        var error  = Interop.WaitableSetPoll(waitableHandle, null);
-        if(error != 0)
-        {
-            throw new Exception($"WaitableSetPoll failed with error code: {error}");
-        }
-    }
-
-    internal static void Join(int readerWriterHandle, int waitableHandle, WaitableInfoState waitableInfoState) 
-    {
-        AddTaskToWaitables(waitableHandle, readerWriterHandle, waitableInfoState);
-        Interop.WaitableJoin(readerWriterHandle, waitableHandle);
-    }
-
-    // TODO: Revisit this to see if we can remove it.
-    // Only allow joining to a handle directly when there is no waitable.
-    public static void Join(int handle) 
-    {
-        Interop.WaitableJoin(handle, 0);
-    }
-
-    private static void AddTaskToWaitables(int waitableSetHandle, int waitableHandle, WaitableInfoState waitableInfoState)
-    {
-        var waitableSetOfTasks = pendingTasks.GetOrAdd(waitableSetHandle, _ => new ConcurrentDictionary<int, WaitableInfoState>());
-        waitableSetOfTasks[waitableHandle] = waitableInfoState;
-    }
-
-    // unsafe because we use a fixed size buffer.
-    public static unsafe EventWaitable WaitableSetWait(int waitableSetHandle) 
-    {
-        uint* buffer = stackalloc uint[2];
-        var eventCode = (EventCode)Interop.WaitableSetWait(waitableSetHandle, buffer);
-        return new EventWaitable(eventCode, buffer[0], buffer[1]);
-    }
-
-    public static void WaitableSetDrop(int handle) 
-    {
-        Interop.WaitableSetDrop(handle);
-    }
-
-    // unsafe because we are using pointers.
-    public static unsafe void ContextSet(ContextTask* contextTask)
-    {
-        Interop.ContextSet(contextTask);
-    }
-
-    // unsafe because we are using pointers.
-    public static unsafe ContextTask* ContextGet()
-    {
-        return Interop.ContextGet();
-    }
-
-    // unsafe because we are using pointers.
-    public static unsafe int Callback(EventWaitable e)
-    {
-        ContextTask* contextTaskPtr = ContextGet();
-
-        var waitables = pendingTasks[contextTaskPtr->WaitableSetHandle];
-        var waitableInfoState = waitables[e.Waitable];
-
-        if (e.IsDropped)
-        {
-            waitableInfoState.FutureStream!.OtherSideDropped();
-        }
-
-        if (e.IsCompleted || e.IsDropped)
-        {
-            // The operation is complete so we can free the buffer and remove the waitable from our dicitonary
-            waitables.Remove(e.Waitable, out _);
-            if (e.IsSubtask)
-            {
-                switch (e.SubtaskStatus)
-                {
-                    case { IsStarting: true }:
-                        throw new Exception("unexpected subtask status Starting " + e.Code);
-
-                    case { IsStarted: true }:
-                        break;
-
-                    case { IsReturned: true }:
-                        waitableInfoState.SetResult(e.WaitableCount);
-                        Interop.SubtaskDrop(e.Waitable);
-                        break;
-
-                    default:
-                        throw new Exception("TODO: subtask status " + e.Code);
-                }
-            }
-            else
-            {
-                if (e.IsDropped)
-                {
-                    waitableInfoState.SetException(new StreamDroppedException());
-                }
-                else
-                {
-                    // This may add a new waitable to the set.
-                    waitableInfoState.SetResult(e.WaitableCount);
-                }
-            }
-
-            if (waitables.Count == 0)
-            {
-                ContextSet(null);
-                Marshal.FreeHGlobal((IntPtr)contextTaskPtr);
-                return (int)CallbackCode.Exit;
-            }
-
-            return (int)CallbackCode.Wait | (int)(contextTaskPtr->WaitableSetHandle << 4);
-        }
-
-        throw new NotImplementedException($"WaitableStatus not implemented {e.WaitableStatus.State} in set {contextTaskPtr->WaitableSetHandle}");
-    }
-
-    // This method is unsafe because we are using unmanaged memory to store the context.
-    internal static unsafe Task TaskFromStatus(uint status)
+    public static Task<T> TaskFromStatus<T>(uint status, Func<T> liftFunc, Action? onCompleted = null)
     {
         var subtaskStatus = new SubtaskStatus(status);
-        status = status & 0xF;
+        var tcs = new TaskCompletionSource<T>();
 
-        var tcs = new TaskCompletionSource<int>();
         if (subtaskStatus.IsStarting || subtaskStatus.IsStarted)
         {
-            ContextTask* contextTaskPtr = ContextGet();
-            if (contextTaskPtr == null)
-            {
-                contextTaskPtr = AllocateAndSetNewContext();
-            }
-
-            Join(subtaskStatus.Handle, contextTaskPtr->WaitableSetHandle, new WaitableInfoState(tcs));
-
-            return tcs.Task;
+            var intTaskCompletionSource = new TaskCompletionSource<int>();
+            intTaskCompletionSource.Task.ContinueWith(_ => Complete(), TaskContinuationOptions.ExecuteSynchronously);
+            Wait(subtaskStatus.Handle, new WaitableInfoState(intTaskCompletionSource));
         }
         else if (subtaskStatus.IsReturned)
         {
-            tcs.SetResult(0);
-            return tcs.Task;
+            Complete();
         }
         else
         {
             throw new Exception($"unexpected subtask status: {status}");
         }
-    }
 
-    // unsafe because we are using pointers.
-    public static unsafe Task<T> TaskFromStatus<T>(uint status, Func<T> liftFunc)
-    {
-        var subtaskStatus = new SubtaskStatus(status);
+        return tcs.Task;
 
-        if (subtaskStatus.IsStarting || subtaskStatus.IsStarted)
+        void Complete()
         {
-            ContextTask* contextTaskPtr = ContextGet();
-            if (contextTaskPtr == null) {
-                contextTaskPtr = AllocateAndSetNewContext();
+            T result;
+            try
+            {
+                result = liftFunc();
+            }
+            catch (Exception e)
+            {
+                onCompleted?.Invoke();
+                tcs.SetException(e);
+                return;
             }
 
-            var intTaskCompletionSource = new TaskCompletionSource<int>();
-            var tcs = new LiftingTaskCompletionSource<T>(intTaskCompletionSource, liftFunc);
-            Join(subtaskStatus.Handle, contextTaskPtr->WaitableSetHandle, new WaitableInfoState(intTaskCompletionSource));
-
-            return tcs.Task;
+            onCompleted?.Invoke();
+            tcs.SetResult(result);
         }
-        else if (subtaskStatus.IsReturned)
-        {
-            var tcs = new TaskCompletionSource<T>();
-            tcs.SetResult(liftFunc());
-            return tcs.Task;
-        }
-        else 
-        {
-            throw new Exception($"unexpected subtask status: {status}");
-        }
-    }
-
-    // Placeholder, TODO: Needs implementing for async functions that return values.
-    internal class LiftingTaskCompletionSource<T> : TaskCompletionSource<T>
-    {
-        internal LiftingTaskCompletionSource(TaskCompletionSource<int> innerTaskCompletionSource, Func<T> liftFunc)
-        {
-            innerTaskCompletionSource.Task.ContinueWith(t => {
-                if (t.Status == TaskStatus.RanToCompletion)
-                {
-                    try
-                    {
-                        SetResult(liftFunc());
-                    }
-                    catch(Exception e)
-                    {
-                        SetException(e);
-                    }
-                }
-                else if (t.Status == TaskStatus.Faulted)
-                {
-                    SetException(t.Exception!);
-                }
-                else if (t.Status == TaskStatus.Canceled)
-                {
-                    SetCanceled();
-                }
-                else
-                {
-                    throw new NotImplementedException("LiftingTaskCompletionSource unexpected task status " + t.Status);
-                }
-            }, TaskContinuationOptions.ExecuteSynchronously);
-        }
-    }
-
-    // unsafe because we are working with native memory.
-    internal static unsafe ContextTask* AllocateAndSetNewContext()
-    {
-        var contextTaskPtr = (ContextTask *)Marshal.AllocHGlobal(Marshal.SizeOf<ContextTask>());
-        contextTaskPtr->WaitableSetHandle = WaitableSetNew();
-        ContextSet(contextTaskPtr);
-        return contextTaskPtr;
     }
 }
 
@@ -312,7 +98,9 @@ public delegate uint StreamRead(int handle, IntPtr buffer, uint length);
 /// Lifts the first <paramref name="count"/> values from canonical ABI memory at <paramref name="buffer"/>
 /// into <paramref name="resultBuffer"/>.
 public delegate Array Lift(IntPtr buffer, Array resultBuffer, int count);
-public delegate void Lower(object payload, List<Action> cleanups);
+/// Lowers the first <paramref name="count"/> values of <paramref name="payload"/> to canonical ABI memory at
+/// <paramref name="buffer"/>. The cleanups free what the values point to.
+public delegate void Lower(Array payload, IntPtr buffer, int count, List<Action> cleanups);
 public delegate uint CancelRead(int handle);
 public delegate uint CancelWrite(int handle);
 
@@ -325,7 +113,7 @@ public class CancelableRead(IVTable cancelableVTable, int handle) : ICancelable
 {
     public uint Cancel()
     {
-        return cancelableVTable.CancelRead(handle);        
+        return AsyncSupport.Cancel(handle, cancelableVTable.CancelRead);
     }
 }
 
@@ -333,7 +121,7 @@ public class CancelableWrite(IVTable cancelableVTable, int handle) : ICancelable
 {
     public uint Cancel()
     {
-        return cancelableVTable.CancelWrite(handle);        
+        return AsyncSupport.Cancel(handle, cancelableVTable.CancelWrite);
     }
 }
 
@@ -505,7 +293,7 @@ public abstract class ReaderBase : IFutureStream
         {
             System.Diagnostics.Debug.Assert(vTable.Size > 0, $"Did not compute size for {typeof(T)}.");
             IntPtr bufferPtr = (IntPtr)global::System.Runtime.InteropServices.NativeMemory.AlignedAlloc(vTable.Size * (uint)length, vTable.Align);
-            cleanups.Add(() => global::System.Runtime.InteropServices.NativeMemory.Free((void*)bufferPtr));
+            cleanups.Add(() => global::System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bufferPtr));
             return bufferPtr;
         }
     }
@@ -528,8 +316,7 @@ public abstract class ReaderBase : IFutureStream
 
     internal abstract uint VTableRead(IntPtr bufferPtr, int length);
 
-    // unsafe as we are working with pointers.
-    internal unsafe ComponentTask<int> ReadInternal(IntPtr buffer, int length, IVTable vtable)
+    internal ComponentTask<int> ReadInternal(IntPtr buffer, int length, IVTable vtable)
     {
         if (Handle == 0)
         {
@@ -538,28 +325,22 @@ public abstract class ReaderBase : IFutureStream
 
         if (writerDropped)
         {
-            throw new StreamDroppedException();    
+            throw new StreamDroppedException();
         }
 
+        var task = new ComponentTask<int>(new CancelableRead(vtable, Handle));
+        var state = new WaitableInfoState(task, this);
         var status = new WaitableStatus(VTableRead(buffer, length));
         if (status.IsBlocked)
         {
-            var task = new ComponentTask<int>(new CancelableRead(vtable, Handle));
-            ContextTask* contextTaskPtr = AsyncSupport.ContextGet();
-            if(contextTaskPtr == null)
-            {
-                contextTaskPtr = AsyncSupport.AllocateAndSetNewContext();
-            }
-
-            AsyncSupport.Join(Handle, contextTaskPtr->WaitableSetHandle, new WaitableInfoState(task, this));
-            return task;
+            AsyncSupport.Wait(Handle, state);
         }
-        if (status.IsCompleted)
+        else
         {
-            return ComponentTask<int>.FromResult((int)status.Count);
+            state.Complete(status);
         }
 
-        throw new NotImplementedException(status.State.ToString());
+        return task;
     }
 
     void IFutureStream.OtherSideDropped()
@@ -575,6 +356,7 @@ public abstract class ReaderBase : IFutureStream
         if (Handle != 0)
         {
             VTableDrop();
+            Handle = 0;
         }
     }
 
@@ -641,10 +423,13 @@ public class FutureReader<T>(int handle, FutureVTable vTable) : ReaderBase(handl
                     readTask.SetException(e);
                 }
             }
-            else if (!it.IsCanceled)
+            else if (it.IsCanceled)
             {
-                //TODO
-                throw new NotImplementedException("faulted future read not implemented");
+                readTask.TrySetCanceled();
+            }
+            else
+            {
+                readTask.SetException(it.Exception!.InnerException!);
             }
 
             foreach(var cleanup in cleanups)
@@ -724,11 +509,6 @@ public class StreamReader<T>(int handle, StreamVTable vTable) :  ReaderBase(hand
                 // Primitives were read straight into resultBuffer, and have no Lift.
                 VTable.Lift?.Invoke(buf, resultBuffer, it.Result);
             }
-            else if (!it.IsCanceled)
-            {
-                //TODO
-                throw new NotImplementedException("faulted stream read not implemented");
-            }
 
             foreach(var cleanup in cleanups)
             {
@@ -752,13 +532,24 @@ public class StreamReader<T>(int handle, StreamVTable vTable) :  ReaderBase(hand
 
 public abstract class WriterBase : IFutureStream
 {
-    private nint bufferPtr;
     private bool readerDropped;
-    private bool canDrop;
+    private bool hasWritten;
 
     internal WriterBase(int handle)
     {
         Handle = handle;
+        AsyncSupport.TrackWriter(this);
+    }
+
+    // Called once when the writer is dropped or its handle is given to somebody else.
+    internal Action? Released { get; set; }
+
+    private void Release()
+    {
+        Handle = 0;
+        Action? released = Released;
+        Released = null;
+        released?.Invoke();
     }
 
     internal int Handle { get; private set; }
@@ -770,14 +561,16 @@ public abstract class WriterBase : IFutureStream
             throw new InvalidOperationException("Handle already taken");
         }
         var handle = Handle;
-        Handle = 0;
+        Release();
         return handle;
     }
 
     internal abstract uint VTableWrite(IntPtr bufferPtr, int length);
 
-    // unsafe as we are working with pointers.
-    internal unsafe ComponentTask<int> WriteInternal(Func<List<Action>, nint> lowerPayload, int length, IVTable cancelable)
+    // A future can't be dropped before its value has been written.
+    internal abstract bool MustWrite { get; }
+
+    internal ComponentTask<int> WriteInternal(Func<List<Action>, nint> lowerPayload, int length, IVTable cancelable)
     {
         if (Handle == 0)
         {
@@ -786,44 +579,54 @@ public abstract class WriterBase : IFutureStream
 
         if (readerDropped)
         {
-            throw new StreamDroppedException();    
+            throw new StreamDroppedException();
         }
         var cleanups = new List<Action>();
-        bufferPtr = lowerPayload(cleanups);
+        nint bufferPtr = lowerPayload(cleanups);
 
+        var task = new ComponentTask<int>(new CancelableWrite(cancelable, Handle));
+        task.ContinueWith(t =>
+        {
+            foreach (var cleanup in cleanups)
+            {
+                cleanup();
+            }
+
+            if (t.IsCanceled)
+            {
+                hasWritten = false;
+            }
+        });
+
+        var state = new WaitableInfoState(task, this);
         var status = new WaitableStatus(VTableWrite(bufferPtr, length));
-        canDrop = true;  // We can only call drop once something has been written.
+        hasWritten = true;
         if (status.IsBlocked)
         {
-            var tcs = new ComponentTask<int>(new CancelableWrite(cancelable, Handle));
-            tcs.ContinueWith(t =>
-            {
-                foreach(var cleanup in cleanups)
-                {
-                    cleanup();
-                }
-
-                if (t.IsCanceled)
-                {
-                    canDrop = false;
-                }
-            });
-
-            ContextTask* contextTaskPtr = AsyncSupport.ContextGet();
-            if(contextTaskPtr == null)
-            {
-                contextTaskPtr = AsyncSupport.AllocateAndSetNewContext();
-            }
-            AsyncSupport.Join(Handle, contextTaskPtr->WaitableSetHandle, new WaitableInfoState(tcs, this));
-            return tcs;
+            AsyncSupport.Wait(Handle, state);
         }
-
-        if (status.IsCompleted)
+        else
         {
-            return ComponentTask<int>.FromResult((int)status.Count);
+            state.Complete(status);
         }
 
-        throw new NotImplementedException($"Unsupported write status {status.State}");
+        return task;
+    }
+
+    // The buffer has to stay valid until the other side has read from it.
+    internal static unsafe nint LowerPayload<T>(T[] payload, Lower? lower, IVTable vtable, List<Action> cleanups)
+    {
+        if (lower == null)
+        {
+            var handle = GCHandle.Alloc(payload, GCHandleType.Pinned);
+            cleanups.Add(() => handle.Free());
+            return handle.AddrOfPinnedObject();
+        }
+
+        var buffer = (nint)NativeMemory.AlignedAlloc(vtable.Size * (uint)payload.Length, Math.Max(vtable.Align, 1));
+        lower(payload, buffer, payload.Length, cleanups);
+        cleanups.Add(() => NativeMemory.AlignedFree((void*)buffer));
+        return buffer;
     }
 
     void IFutureStream.OtherSideDropped()
@@ -836,9 +639,10 @@ public abstract class WriterBase : IFutureStream
     void Dispose(bool _disposing)
     {
         // Free unmanaged resources if any.
-        if (Handle != 0 && canDrop)
+        if (Handle != 0 && (hasWritten || !MustWrite))
         {
             VTableDrop();
+            Release();
         }
     }
 
@@ -856,6 +660,8 @@ public abstract class WriterBase : IFutureStream
 
 public class FutureWriter(int handle, FutureVTable vTable) : WriterBase(handle)
 {
+    internal override bool MustWrite => true;
+
     public FutureVTable VTable { get; private set; } = vTable;
 
     public ComponentTask<int> Write()
@@ -876,25 +682,13 @@ public class FutureWriter(int handle, FutureVTable vTable) : WriterBase(handle)
 
 public class FutureWriter<T>(int handle, FutureVTable vTable) : WriterBase(handle)
 {
-    public FutureVTable VTable { get; private set; } = vTable;
+    internal override bool MustWrite => true;
 
-    private nint LowerPayload(T payload, List<Action> cleanups)
-    {
-        if (VTable.Lower == null)
-        {
-            return GCHandle.Alloc(payload, GCHandleType.Pinned).AddrOfPinnedObject();
-        }
-        else
-        {
-            // Lower the payload
-            VTable.Lower(payload, cleanups);
-            return InteropReturnArea.returnArea.AddressOfReturnArea();
-        }
-    }
+    public FutureVTable VTable { get; private set; } = vTable;
 
     public ComponentTask<int> Write(T payload)
     {
-        return WriteInternal(cleanups => LowerPayload(payload, cleanups), 1, VTable);
+        return WriteInternal(cleanups => LowerPayload(new T[] { payload }, VTable.Lower, VTable, cleanups), 1, VTable);
     }
 
     internal override uint VTableWrite(IntPtr bufferPtr, int length)
@@ -910,6 +704,8 @@ public class FutureWriter<T>(int handle, FutureVTable vTable) : WriterBase(handl
 
 public class StreamWriter(int handle, StreamVTable vTable) : WriterBase(handle)
 {
+    internal override bool MustWrite => false;
+
     public StreamVTable VTable { get; private set; } = vTable;
 
     public ComponentTask<int> Write()
@@ -930,26 +726,13 @@ public class StreamWriter(int handle, StreamVTable vTable) : WriterBase(handle)
 
 public class StreamWriter<T>(int handle, StreamVTable vTable) : WriterBase(handle)
 {
-    private nint bufferPtr;
-    public StreamVTable VTable { get; private set; } = vTable;
+    internal override bool MustWrite => false;
 
-    private nint LowerPayload(T[] payload, List<Action> cleanups)
-    {
-        if (VTable.Lower == null)
-        {
-            return GCHandle.Alloc(payload, GCHandleType.Pinned).AddrOfPinnedObject();
-        }
-        else
-        {
-            // Lower the payload
-            VTable.Lower(payload, cleanups);
-            return InteropReturnArea.returnArea.AddressOfReturnArea();
-        }
-    }
+    public StreamVTable VTable { get; private set; } = vTable;
 
     public ComponentTask<int> Write(T[] payload)
     {
-        return WriteInternal(cleanups => LowerPayload(payload, cleanups), payload.Length, VTable);
+        return WriteInternal(cleanups => LowerPayload(payload, VTable.Lower, VTable, cleanups), payload.Length, VTable);
     }
 
     internal override uint VTableWrite(IntPtr bufferPtr, int length)
@@ -974,6 +757,29 @@ internal struct WaitableInfoState
     internal WaitableInfoState(TaskCompletionSource<int> taskCompletionSource)
     {
         this.taskCompletionSource = taskCompletionSource;
+    }
+
+    // Completes a read or write. What was transferred before the other side was dropped counts, so only the next
+    // operation fails then.
+    internal void Complete(WaitableStatus status)
+    {
+        if (status.IsDropped)
+        {
+            FutureStream!.OtherSideDropped();
+        }
+
+        if (status.IsCancelled && status.Count == 0)
+        {
+            componentTaskInt!.TrySetCanceled();
+        }
+        else if (status.IsDropped && status.Count == 0)
+        {
+            SetException(new StreamDroppedException());
+        }
+        else
+        {
+            SetResult((int)status.Count);
+        }
     }
 
     internal void SetResult(int count)
@@ -1052,12 +858,15 @@ public abstract class ComponentTask
             throw new InvalidOperationException("Cannot cancel a task that was created as completed with a result.");
         }
 
-        uint cancelReturn = cancelableVTable.Cancel();
-        SetCanceled();
-        return (CancelCode)cancelReturn;
+        // What was transferred before the cancellation counts.
+        var status = new WaitableStatus(cancelableVTable.Cancel());
+        TrySetCanceled();
+        return (CancelCode)status.State;
     }
 
     public abstract void SetCanceled();
+
+    internal abstract bool TrySetCanceled();
 
     public virtual void SetResult()
     {
@@ -1109,13 +918,18 @@ public class ComponentTask<T> : ComponentTask
     public static ComponentTask<T> FromResult(T result)
     {
         var task = new ComponentTask<T>();
-        task.tcs.SetResult(result);
+        task.SetResult(result);
         return task;
     }
 
     public override void SetCanceled()
     {
         tcs.SetCanceled();
+    }
+
+    internal override bool TrySetCanceled()
+    {
+        return tcs.TrySetCanceled();
     }
 
     public override void SetException(Exception e)
