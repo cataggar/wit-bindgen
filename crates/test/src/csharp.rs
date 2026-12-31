@@ -46,7 +46,6 @@ impl LanguageMethods for Csharp {
             name,
             "error-context.wit"
                 | "resource-fallible-constructor.wit"
-                | "async-resource-func.wit"
                 | "import-export-resource.wit"
                 | "issue-1433.wit"
                 | "named-fixed-length-list.wit"
