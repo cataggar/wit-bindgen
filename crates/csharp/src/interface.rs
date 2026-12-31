@@ -1,3 +1,4 @@
+use crate::CSharpRuntime;
 use crate::csharp_ident::ToCSharpIdent;
 use crate::function::FunctionBindgen;
 use crate::function::ResourceInfo;
@@ -377,14 +378,6 @@ impl InterfaceGenerator<'_> {
                 "#
             );
 
-            uwrite!(
-                self.csharp_interop_src,
-                r#"
-                [global::System.Runtime.InteropServices.DllImportAttribute("{import_module_name}", EntryPoint = "[{future_stream_name_lower}-drop-writeable-{index}]{future_name}"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-                internal static extern void {future_stream_name}DropWriteable{upper_camel_future_type}(int writeable);
-                "#
-            );
-
             match future.generic_type_name.as_str() {
                 "" => {
                     if !bool_non_generic_new_added {
@@ -455,26 +448,19 @@ impl InterfaceGenerator<'_> {
                         && let Some(payload_type) = canonical_payload
                     {
                         let lower_code = self.lower_to_memory("ptr", "typedToLower", &payload_type);
-                        let size_align = self.csharp_gen.sizes.params(Some(&payload_type));
-                        // TODO: Wasm64
-                        self.csharp_gen.return_area_size = self
-                            .csharp_gen
-                            .return_area_size
-                            .max(size_align.size.size_wasm32());
-                        self.csharp_gen.return_area_align = self
-                            .csharp_gen
-                            .return_area_align
-                            .max(size_align.align.align_wasm32());
-                        self.csharp_gen.needs_export_return_area = true;
                         let qualified_generic_type_name = &future.qualified_generic_type_name;
                         uwrite!(
                             self.csharp_interop_src,
                             r#"
-                            public static unsafe void {future_stream_name}Lower{upper_camel_future_type}(object toLower, global::System.Collections.Generic.List<global::System.Action> cleanups) 
+                            public static unsafe void {future_stream_name}Lower{upper_camel_future_type}(Array toLower, IntPtr buffer, int count, global::System.Collections.Generic.List<global::System.Action> cleanups)
                             {{
-                                var ptr = InteropReturnArea.returnArea.AddressOfReturnArea();
-                                var typedToLower = ({qualified_generic_type_name})toLower;
-                                {lower_code}
+                                var elements = ({qualified_generic_type_name}[])toLower;
+                                for (int i = 0; i < count; i++)
+                                {{
+                                    IntPtr ptr = buffer + i * {size};
+                                    var typedToLower = elements[i];
+                                    {lower_code}
+                                }}
                             }}
                             "#
                         );
@@ -550,62 +536,34 @@ impl InterfaceGenerator<'_> {
 
         let interop_camel_name = func.item_name().to_upper_camel_case();
 
-        let sig = self
-            .resolve
-            .wasm_signature(self.world(), AbiVariant::GuestImport, func);
+        let is_async = InterfaceGenerator::is_async(&func.kind);
+        let abi_variant = if is_async {
+            self.csharp_gen.needs_async_support = true;
+            AbiVariant::GuestImportAsync
+        } else {
+            AbiVariant::GuestImport
+        };
+        let sig = self.resolve.wasm_signature(self.world(), abi_variant, func);
 
-        let is_async = matches!(
-            func.kind,
-            FunctionKind::AsyncFreestanding
-                | FunctionKind::AsyncStatic(_)
-                | FunctionKind::AsyncMethod(_)
-        );
-
-        let mut wasm_result_type = match &sig.results[..] {
-            [] => {
-                if is_async {
-                    "uint"
-                } else {
-                    "void"
-                }
-            }
+        let wasm_result_type = match &sig.results[..] {
+            [] => "void",
+            [_] if is_async => "uint",
             [result] => crate::world_generator::wasm_type(*result),
             _ => unreachable!(),
         };
 
         let (result_type, results) = self.func_payload_and_return_type(func);
 
-        let is_async = InterfaceGenerator::is_async(&func.kind);
-
-        let requires_async_return_buffer_param = is_async && !sig.results.is_empty();
-        let sig_unsafe = if requires_async_return_buffer_param {
-            "unsafe "
-        } else {
-            ""
-        };
-
-        let wasm_params: String = {
-            let param_list = sig
-                .params
-                .iter()
-                .enumerate()
-                .map(|(i, param)| {
-                    let ty = crate::world_generator::wasm_type(*param);
-                    format!("{ty} p{i}")
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            if requires_async_return_buffer_param {
-                if param_list.is_empty() {
-                    "nint taskResultBuffer".to_string()
-                } else {
-                    format!("{param_list}, nint taskResultBuffer")
-                }
-            } else {
-                param_list
-            }
-        };
+        let wasm_params = sig
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, param)| {
+                let ty = crate::world_generator::wasm_type(*param);
+                format!("{ty} p{i}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
 
         let mut funcs: Vec<(String, String)> = Vec::new();
         funcs.push(self.gen_import_src(func, &results, ParameterType::ABI));
@@ -613,11 +571,7 @@ impl InterfaceGenerator<'_> {
         let include_additional_functions = func
             .params
             .iter()
-            .skip(if let FunctionKind::Method(_) = &func.kind {
-                1
-            } else {
-                0
-            })
+            .skip(is_method(func) as usize)
             .any(|param| self.is_primative_list(&param.ty));
 
         if include_additional_functions {
@@ -626,7 +580,6 @@ impl InterfaceGenerator<'_> {
         }
 
         let import_name = if is_async {
-            wasm_result_type = "uint";
             format!("[async-lower]{}", func.name)
         } else {
             func.name.to_string()
@@ -638,7 +591,7 @@ impl InterfaceGenerator<'_> {
             public static class {interop_camel_name}WasmInterop
             {{
                 [global::System.Runtime.InteropServices.DllImportAttribute("{import_module_name}", EntryPoint = "{import_name}"), global::System.Runtime.InteropServices.WasmImportLinkageAttribute]
-                public static extern {sig_unsafe}{wasm_result_type} wasmImport{interop_camel_name}({wasm_params});
+                public static extern {wasm_result_type} wasmImport{interop_camel_name}({wasm_params});
             }}
             "#
         );
@@ -739,7 +692,7 @@ impl InterfaceGenerator<'_> {
                 .iter()
                 .enumerate()
                 .map(|(i, Param { name, .. })| {
-                    if i == 0 && matches!(&func.kind, FunctionKind::Method(_)) {
+                    if i == 0 && is_method(func) {
                         "this".to_owned()
                     } else {
                         name.to_csharp_ident()
@@ -748,113 +701,156 @@ impl InterfaceGenerator<'_> {
                 .collect(),
             results.to_vec(),
             parameter_type,
-            func.result,
         );
-        bindgen.futures_and_streams = func.find_futures_and_streams(bindgen.interface_gen.resolve);
+        bindgen.set_func(func);
 
         let async_ = InterfaceGenerator::is_async(&func.kind);
-        let mut src: String;
+        let src: String;
 
         if async_ {
-            // TODO: Use lower_to_memory as per Go ?
             let sig = bindgen.interface_gen.resolve.wasm_signature(
                 bindgen.interface_gen.world(),
                 AbiVariant::GuestImportAsync,
                 func,
             );
 
-            let async_status_var = bindgen.locals.tmp("result");
-            let requires_async_return_buffer_param = func.result.is_some();
-            let async_return_buffer = if requires_async_return_buffer_param {
-                Some(bindgen.emit_allocation_for_type(&func.result.unwrap()))
-            } else {
-                None
-            };
+            // The callee can read the parameters until it returns, which may be after this method has returned.
+            bindgen.free_lowered = true;
+            let cleanups = bindgen.cleanups_var();
 
-            let csharp_param_names = func
+            let param_names = func
                 .params
                 .iter()
-                .map(|param| param.name.to_csharp_ident())
+                .enumerate()
+                .map(|(i, param)| {
+                    if i == 0 && is_method(func) {
+                        "this".to_owned()
+                    } else {
+                        param.name.to_csharp_ident()
+                    }
+                })
                 .collect::<Vec<_>>();
 
-            let (lower, wasm_params) = if sig.indirect_params {
-                todo!("indirect params not supported for async imports yet");
+            let mut wasm_params = Vec::new();
+            if sig.indirect_params {
+                let types = func.params.iter().map(|param| &param.ty);
+                // TODO: Wasm64
+                let sizes = &bindgen.interface_gen.csharp_gen.sizes;
+                let info = sizes.record(types.clone());
+                let offsets = sizes
+                    .field_offsets(types)
+                    .into_iter()
+                    .map(|(offset, _)| offset.size_wasm32())
+                    .collect::<Vec<_>>();
+                let buffer = bindgen.locals.tmp("paramsBuffer");
+                uwriteln!(
+                    bindgen.src,
+                    "nint {buffer} = (nint)global::System.Runtime.InteropServices.NativeMemory.AlignedAlloc({}, {});",
+                    info.size.size_wasm32(),
+                    info.align.align_wasm32()
+                );
+                bindgen.free_with_cleanups(&format!("(void*){buffer}"), "AlignedFree");
+                for ((name, param), offset) in param_names.iter().zip(&func.params).zip(offsets) {
+                    abi::lower_to_memory(
+                        bindgen.interface_gen.resolve,
+                        bindgen.interface_gen.world(),
+                        &mut bindgen,
+                        format!("({buffer} + {offset})"),
+                        name.clone(),
+                        &param.ty,
+                    );
+                }
+                wasm_params.push(buffer);
             } else {
-                let wasm_params: Vec<String> = csharp_param_names
-                    .iter()
-                    .zip(&func.params)
-                    .flat_map(|(name, param)| {
-                        abi::lower_flat(
-                            bindgen.interface_gen.resolve,
-                            bindgen.interface_gen.world(),
-                            &mut bindgen,
-                            name.clone(),
-                            &param.ty,
-                        )
-                    })
-                    .collect();
-                (mem::take(&mut bindgen.src), wasm_params)
+                for (name, param) in param_names.iter().zip(&func.params) {
+                    wasm_params.extend(abi::lower_flat(
+                        bindgen.interface_gen.resolve,
+                        bindgen.interface_gen.world(),
+                        &mut bindgen,
+                        name.clone(),
+                        &param.ty,
+                    ));
+                }
+            }
+
+            let status = bindgen.locals.tmp("status");
+            let result_buffer = func.result.map(|ty| {
+                let buffer = bindgen.emit_allocation_for_type(&ty);
+                bindgen.free_with_cleanups(&buffer, "AlignedFree");
+                wasm_params.push(format!("(nint){buffer}"));
+                buffer
+            });
+
+            let resource_name = match &func.kind {
+                FunctionKind::AsyncMethod(id) | FunctionKind::AsyncStatic(id) => format!(
+                    ".{}",
+                    bindgen.interface_gen.csharp_gen.all_resources[id]
+                        .name
+                        .to_upper_camel_case()
+                ),
+                _ => String::new(),
             };
-            let name = func.name.to_upper_camel_case();
-            let raw_name = format!("{interop_name}.{name}WasmInterop.wasmImport{name}");
+            let name = func.item_name().to_upper_camel_case();
+            let wasm_params = wasm_params.join(", ");
+            let lower = mem::take(&mut bindgen.src);
 
-            let mut wasm_param_refs: Vec<&str> = wasm_params.iter().map(|v| v.as_str()).collect();
-
-            let async_return_buffer_prefixed;
-
-            if func.result.is_some() {
-                // Build a new owned string with the prefix
-                async_return_buffer_prefixed =
-                    Some(format!("(nint){}", async_return_buffer.as_ref().unwrap()));
-                // Borrow from that owned string
-                wasm_param_refs.push(async_return_buffer_prefixed.as_ref().unwrap().as_str());
-            }
-
-            let wasm_params = wasm_param_refs.join(", ");
-
-            // TODO: lift expr
-            let code = format!(
-                "{lower}
-var {async_status_var} = {raw_name}({wasm_params});
-"
+            let mut code = format!(
+                "var {cleanups} = new global::System.Collections.Generic.List<global::System.Action>();
+                {lower}
+                var {status} = {interop_name}{resource_name}.{name}WasmInterop.wasmImport{name}({wasm_params});
+                "
             );
+            let on_completed = format!("() => {cleanups}.ForEach(static cleanup => cleanup())");
 
-            src = format!("{code}");
+            match (func.result, result_buffer) {
+                (Some(ty), Some(buffer)) => {
+                    let (lift, mut result) = self.lift_from_memory(&buffer, &ty, Some(func));
+                    let mut unwrap = String::new();
+                    let mut return_type = self.type_name_with_qualifier(&ty, true);
+                    for (level, id) in results.iter().enumerate() {
+                        self.csharp_gen.needs_wit_exception = true;
+                        let TypeDefKind::Result(result_type) = &self.resolve.types[*id].kind else {
+                            unreachable!()
+                        };
+                        let exception = match &result_type.err {
+                            Some(ty) => {
+                                format!("WitException<{}>", self.type_name_with_qualifier(ty, true))
+                            }
+                            None => "WitException".to_owned(),
+                        };
+                        return_type = match &result_type.ok {
+                            Some(ty) => self.type_name_with_qualifier(ty, true),
+                            None => "None".to_owned(),
+                        };
+                        uwriteln!(
+                            unwrap,
+                            "var result{level} = {result};
+                            if (!result{level}.IsOk)
+                            {{
+                                throw new {exception}(result{level}.AsErr!, {level});
+                            }}
+                            "
+                        );
+                        result = format!("result{level}.AsOk");
+                    }
 
-            let bindgen_src = bindgen.src;
-            if let Some(buffer) = async_return_buffer {
-                let ty = bindgen.result_type.expect("expected a result type");
-                let (lift_expr, res) = self.lift_from_memory(&buffer, &ty, Some(func));
-                uwriteln!(src, "{}", bindgen_src);
-                let return_type = self.type_name_with_qualifier(&ty, true);
-
-                let lift_func = format!(
-                    "() => {{
-                        {lift_expr}
-
-                        return {res};
-                    }}"
-                );
-                uwriteln!(
-                    src,
-                    "
-                    var task = AsyncSupport.TaskFromStatus<{return_type}>({async_status_var}, {});",
-                    lift_func
-                );
-                // The callee writes the result into the buffer when it returns, which may be after
-                // this method has returned, so free it only once the task has completed (and lifted).
-                uwriteln!(
-                    src,
-                    "task.ContinueWith(_ => global::System.Runtime.InteropServices.NativeMemory.AlignedFree({buffer}), global::System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously);"
-                );
-                uwriteln!(src, "return task;");
-            } else {
-                uwriteln!(
-                    src,
-                    "
-                    return AsyncSupport.TaskFromStatus({async_status_var});"
-                );
+                    uwriteln!(
+                        code,
+                        "return AsyncSupport.TaskFromStatus<{return_type}>({status}, () =>
+                        {{
+                            {lift}
+                            {unwrap}
+                            return {result};
+                        }}, {on_completed});"
+                    );
+                }
+                _ => uwriteln!(
+                    code,
+                    "return AsyncSupport.TaskFromStatus({status}, {on_completed});"
+                ),
             }
+
+            src = code;
         } else {
             abi::call(
                 bindgen.interface_gen.resolve,
@@ -871,11 +867,7 @@ var {async_status_var} = {raw_name}({wasm_params});
         let params = func
             .params
             .iter()
-            .skip(if let FunctionKind::Method(_) = &func.kind {
-                1
-            } else {
-                0
-            })
+            .skip(is_method(func) as usize)
             .map(|param| {
                 let ty = self.name_with_qualifier(&param.ty, true, parameter_type);
                 let param_name = &param.name;
@@ -926,10 +918,9 @@ var {async_status_var} = {raw_name}({wasm_params});
             (0..sig.params.len()).map(|i| format!("p{i}")).collect(),
             results,
             ParameterType::ABI,
-            func.result,
         );
 
-        bindgen.futures_and_streams = func.find_futures_and_streams(bindgen.interface_gen.resolve);
+        bindgen.set_func(func);
 
         let async_ = matches!(
             func.kind,
@@ -937,6 +928,10 @@ var {async_status_var} = {raw_name}({wasm_params});
                 | FunctionKind::AsyncStatic(_)
                 | FunctionKind::AsyncMethod(_)
         );
+
+        if !async_ && bindgen.interface_gen.csharp_gen.opts.runtime == CSharpRuntime::CoreCLR {
+            bindgen.free_lowered = true;
+        }
 
         abi::call(
             bindgen.interface_gen.resolve,
@@ -949,7 +944,6 @@ var {async_status_var} = {raw_name}({wasm_params});
         );
 
         let src = bindgen.src;
-        let resource_type_name = bindgen.resource_type_name;
 
         let vars = bindgen
             .resource_drops
@@ -984,11 +978,7 @@ var {async_status_var} = {raw_name}({wasm_params});
         let params = func
             .params
             .iter()
-            .skip(if let FunctionKind::Method(_) = &func.kind {
-                1
-            } else {
-                0
-            })
+            .skip(is_method(func) as usize)
             .map(|Param { name, ty, .. }| {
                 let ty = self.type_name_with_qualifier(ty, true);
                 let name = name.to_csharp_ident();
@@ -1042,7 +1032,12 @@ var {async_status_var} = {raw_name}({wasm_params});
             );
         }
 
-        if abi::guest_export_needs_post_return(self.resolve, func) {
+        // The result of an async export is freed when it has been returned. A post-return function can't call imports,
+        // which CoreCLR can do whenever it runs managed code, so memory is freed in the next call instead.
+        if !async_
+            && self.csharp_gen.opts.runtime != CSharpRuntime::CoreCLR
+            && abi::guest_export_needs_post_return(self.resolve, func)
+        {
             let params = sig
                 .results
                 .iter()
@@ -1061,11 +1056,9 @@ var {async_status_var} = {raw_name}({wasm_params});
                 (0..sig.results.len()).map(|i| format!("p{i}")).collect(),
                 Vec::new(),
                 ParameterType::ABI,
-                func.result,
             );
 
-            bindgen.futures_and_streams =
-                func.find_futures_and_streams(bindgen.interface_gen.resolve);
+            bindgen.set_func(func);
 
             abi::post_return(
                 bindgen.interface_gen.resolve,
@@ -1088,92 +1081,35 @@ var {async_status_var} = {raw_name}({wasm_params});
         }
 
         if async_ {
-            let (_namespace, interface_name) =
-                &CSharp::get_class_name_from_qualified_name(self.name);
-            let impl_name = if resource_type_name.is_some() {
-                resource_type_name.unwrap()
-            } else {
-                format!("{}Impl", interface_name.strip_prefix("I").unwrap())
+            let import_module = match interface_key {
+                Some(world_key) => self.resolve.name_world_key(world_key),
+                None => "$root".to_string(),
             };
-
-            let (_import_module_prefix, import_module) = match interface_key {
-                Some(world_key) => {
-                    let interface_world = self.resolve.name_world_key(world_key);
-                    (format!("{interface_world}#"), interface_world)
-                }
-                None => (String::new(), "$root".to_string()),
-            };
-
-            let mut interop_class_name = impl_name.replace("Impl", "Interop");
-            if self.is_world {
-                interop_class_name = interop_class_name.replace("ExportsInterop", "Interop");
-                interop_class_name = format!("Exports.{interop_class_name}");
-            }
 
             let resolve = &self.resolve;
-            let (task_return_param_sig_vec, task_return_param_vec): (Vec<String>, Vec<String>) =
-                func.result
-                    .map(|ty| {
-                        let mut storage = vec![abi::WasmType::I32; MAX_FLAT_PARAMS];
-                        let mut flat = abi::FlatTypes::new(&mut storage);
-                        if resolve.push_flat(self.world(), &ty, &mut flat) {
-                            flat.to_vec()
-                        } else {
-                            vec![abi::WasmType::I32]
-                        }
-                    })
-                    .unwrap_or_default()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, ty)| {
-                        let ty = crate::world_generator::wasm_type(ty);
-                        (format!("{ty} arg{i}"), format!("arg{i}"))
-                    })
-                    .unzip();
+            let task_return_param_sig: Vec<String> = func
+                .result
+                .map(|ty| {
+                    let mut storage = vec![abi::WasmType::I32; MAX_FLAT_PARAMS];
+                    let mut flat = abi::FlatTypes::new(&mut storage);
+                    if resolve.push_flat(self.world(), &ty, &mut flat) {
+                        flat.to_vec()
+                    } else {
+                        vec![abi::WasmType::Pointer]
+                    }
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .map(|(i, ty)| {
+                    let ty = crate::world_generator::wasm_type(ty);
+                    format!("{ty} arg{i}")
+                })
+                .collect();
 
-            let task_return_param_sig = task_return_param_sig_vec.join(", ");
-            let task_return_param = task_return_param_vec.join(", ");
+            let task_return_param_sig = task_return_param_sig.join(", ");
 
-            let resource_type_name = match func.kind {
-                FunctionKind::Method(resource_type_id)
-                | FunctionKind::AsyncMethod(resource_type_id)
-                | FunctionKind::Static(resource_type_id)
-                | FunctionKind::Constructor(resource_type_id) => {
-                    format!(
-                        "Method{}",
-                        self.csharp_gen.all_resources[&resource_type_id]
-                            .name
-                            .to_upper_camel_case()
-                    )
-                }
-                _ => String::new(),
-            };
-
-            uwriteln!(
-                self.src,
-                r#"
-            public static void {camel_name}TaskReturn({task_return_param_sig})
-            {{
-                {interop_class_name}.{resource_type_name}{camel_name}TaskReturn({task_return_param});
-            }}
-            "#
-            );
-
-            let resource_type_name = match func.kind {
-                FunctionKind::Method(resource_type_id)
-                | FunctionKind::AsyncMethod(resource_type_id)
-                | FunctionKind::Static(resource_type_id)
-                | FunctionKind::Constructor(resource_type_id) => {
-                    format!(
-                        "Method{}",
-                        self.csharp_gen.all_resources[&resource_type_id]
-                            .name
-                            .to_upper_camel_case()
-                    )
-                }
-                _ => String::new(),
-            };
-            let task_return_name = format!("{resource_type_name}{camel_name}");
+            let task_return_name = func.name.to_upper_camel_case();
 
             uwriteln!(
                 self.csharp_interop_src,
@@ -1638,11 +1574,7 @@ var {async_status_var} = {raw_name}({wasm_params});
         let params = func
             .params
             .iter()
-            .skip(if let FunctionKind::Method(_) = &func.kind {
-                1
-            } else {
-                0
-            })
+            .skip(is_method(func) as usize)
             .map(|Param { name, ty, .. }| {
                 let ty = self.type_name_with_qualifier(ty, qualifier);
                 let name = name.to_csharp_ident();
@@ -1727,12 +1659,6 @@ var {async_status_var} = {raw_name}({wasm_params});
         func: Option<&Function>,
     ) -> (String, String) {
         let boxed: Box<[String]> = Vec::new().into_boxed_slice();
-        // Futures and streams in the lifted value are named after, and numbered within, the
-        // function they belong to.
-        let futures_and_streams = func
-            .map(|func| func.find_futures_and_streams(self.resolve))
-            .unwrap_or_default();
-
         let mut f = FunctionBindgen::new(
             self,
             func.map_or("", |func| func.item_name()),
@@ -1740,9 +1666,12 @@ var {async_status_var} = {raw_name}({wasm_params});
             boxed,
             vec![],
             ParameterType::ABI,
-            None,
         );
-        f.futures_and_streams = futures_and_streams;
+        // Futures and streams in the lifted value are named after, and numbered within, the
+        // function they belong to.
+        if let Some(func) = func {
+            f.set_func(func);
+        }
         let result = abi::lift_from_memory(
             f.interface_gen.resolve,
             f.interface_gen.world(),
@@ -1764,8 +1693,8 @@ var {async_status_var} = {raw_name}({wasm_params});
             boxed,
             vec![],
             ParameterType::ABI,
-            None,
         );
+        f.free_lowered = true;
         abi::lower_to_memory(
             f.interface_gen.resolve,
             f.interface_gen.world(),
@@ -2201,6 +2130,14 @@ pub fn resource_func_name(resource_name: &str, func_name: &str) -> String {
     name
 }
 
+/// Whether the first parameter of a function is the resource that it is a method of.
+fn is_method(func: &Function) -> bool {
+    matches!(
+        func.kind,
+        FunctionKind::Method(_) | FunctionKind::AsyncMethod(_)
+    )
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ParameterType {
     ABI,
@@ -2244,7 +2181,7 @@ fn modifiers(func: &Function, name: &str, direction: Direction) -> String {
         // Avoid warnings about name clashes.
         //
         // TODO: add other `object` method names here
-        FunctionKind::Method(_) if name == "GetType" => " new",
+        FunctionKind::Method(_) | FunctionKind::AsyncMethod(_) if name == "GetType" => " new",
         _ => "",
     };
 
@@ -2261,14 +2198,7 @@ fn modifiers(func: &Function, name: &str, direction: Direction) -> String {
         _ => "",
     };
 
-    let async_modifier = match &func.kind {
-        FunctionKind::AsyncMethod(_) | FunctionKind::AsyncStatic(_) if abstract_modifier == "" => {
-            " async"
-        }
-        _ => "",
-    };
-
-    format!("{static_modifiers}{abstract_modifier}{async_modifier}{new_modifier}")
+    format!("{static_modifiers}{abstract_modifier}{new_modifier}")
 }
 
 fn int_type(int: Int) -> &'static str {

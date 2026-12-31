@@ -37,6 +37,7 @@ pub struct CSharp {
     pub(crate) needs_wit_exception: bool,
     pub(crate) needs_async_support: bool,
     pub(crate) needs_align_stack_ptr: bool,
+    pub(crate) needs_post_return: bool,
     pub(crate) interface_fragments: HashMap<String, InterfaceTypeAndFragments>,
     pub(crate) world_fragments: Vec<InterfaceFragment>,
     pub(crate) sizes: SizeAlign,
@@ -612,9 +613,33 @@ impl WorldGenerator for CSharp {
                 )
             };
 
-            uwrite!(
-                ret_area_str,
-                "
+            if self.opts.runtime == CSharpRuntime::CoreCLR {
+                // CoreCLR can't give a static field a fixed address that is aligned to 8 bytes on 32-bit platforms.
+                uwrite!(
+                    ret_area_str,
+                    "
+                    {access} static class InteropReturnArea
+                    {{
+                        internal struct ReturnArea
+                        {{
+                            private static readonly unsafe nint buffer = (nint)global::System.Runtime.InteropServices.NativeMemory.AlignedAlloc({}, {});
+
+                            internal nint AddressOfReturnArea()
+                            {{
+                                return buffer;
+                            }}
+                        }}
+
+                        internal static ReturnArea returnArea => default;
+                    }}
+                    ",
+                    self.return_area_size.max(1),
+                    self.return_area_align.max(1)
+                );
+            } else {
+                uwrite!(
+                    ret_area_str,
+                    "
                 {access} static class InteropReturnArea
                 {{
                     [global::System.Runtime.CompilerServices.InlineArrayAttribute({0})]
@@ -634,10 +659,11 @@ impl WorldGenerator for CSharp {
                     internal static ReturnArea returnArea = default;
                 }}
                 ",
-                array_size,
-                self.return_area_align,
-                element_type
-            );
+                    array_size,
+                    self.return_area_align,
+                    element_type
+                );
+            }
 
             src.push_str(&ret_area_str);
         }
@@ -651,6 +677,29 @@ impl WorldGenerator for CSharp {
                     {access} static unsafe void* AlignStackPtr(void* stackAddress, uint alignment)
                     {{
                         return (void*)(((nint)stackAddress) + ((int)alignment - 1) & -(int)alignment);
+                    }}
+                }}
+                "
+            );
+        }
+
+        if self.needs_post_return {
+            uwrite!(
+                src,
+                "
+                internal static class PostReturn
+                {{
+                    private static readonly List<Action> cleanups = new();
+
+                    // Frees the result of the previous export, which the caller has read by now.
+                    internal static List<Action> Start()
+                    {{
+                        foreach (Action cleanup in cleanups)
+                        {{
+                            cleanup();
+                        }}
+                        cleanups.Clear();
+                        return cleanups;
                     }}
                 }}
                 "
@@ -741,6 +790,14 @@ impl WorldGenerator for CSharp {
         if self.needs_async_support {
             src.push_str("\n");
             src.push_str(include_str!("AsyncSupport.cs"));
+
+            src.push_str("\n");
+            src.push_str(match self.opts.runtime {
+                CSharpRuntime::CoreCLR => include_str!("AsyncSupportDotnet.cs"),
+                CSharpRuntime::NativeAOT | CSharpRuntime::Mono => {
+                    include_str!("AsyncSupportComponentModel.cs")
+                }
+            });
 
             src.push_str("\n");
             src.push_str(&include_str!("FutureCommonSupport.cs"));

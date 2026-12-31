@@ -51,6 +51,10 @@ pub enum CSharpRuntime {
     #[default]
     NativeAOT,
     Mono,
+    /// CoreCLR for WASI 0.3. Async exports use the event loop of .NET, so they can wait for timers, sockets and other
+    /// work besides the operations of the component model.
+    #[cfg_attr(feature = "clap", value(name = "core-clr"))]
+    CoreCLR,
 }
 
 #[cfg(test)]
